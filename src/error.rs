@@ -7,7 +7,6 @@ use actix_web::http::header::{self, HeaderName, HeaderValue};
 use actix_web::http::{Method, StatusCode};
 use actix_web::{HttpResponse, ResponseError};
 use serde::{Deserialize, Serialize, Serializer};
-use thiserror::Error;
 
 /// Safe generic message returned to clients for all `500` internal errors.
 pub const INTERNAL_ERROR_MESSAGE: &str = "An internal server error occurred.";
@@ -228,23 +227,48 @@ pub struct ApiErrorBody {
     pub details: Option<serde_json::Value>,
 }
 
-/// Core Actix-web API error type implementing [`actix_web::ResponseError`].
-///
-/// Fields are encapsulated so `status`, `code`, and `500` redaction invariants
-/// cannot be desynchronized. For `500` responses, the original diagnostic
-/// message and optional error source remain accessible server-side via
-/// [`fmt::Display`], [`ApiError::diagnostic_message`], and
-/// [`std::error::Error::source`], while [`ApiError::to_body`] and HTTP
-/// responses always redact to [`INTERNAL_ERROR_MESSAGE`].
-#[derive(Debug, Error)]
-#[error("{code} ({status}): {message}", status = code.http_status())]
-pub struct ApiError {
+#[derive(Debug)]
+struct ApiErrorInner {
     code: ErrorCode,
     message: String,
     details: Option<serde_json::Value>,
-    #[source]
     source: Option<Box<dyn StdError + Send + Sync + 'static>>,
     headers: Vec<(HeaderName, HeaderValue)>,
+}
+
+/// Core Actix-web API error type implementing [`actix_web::ResponseError`].
+///
+/// The inner state is boxed (`8` bytes on the stack) so returning
+/// [`crate::ApiResult<T>`] from handlers never inflates `Ok` return frames or
+/// triggers `clippy::result_large_err`. Fields are encapsulated so `status`,
+/// `code`, and `500` redaction invariants cannot be desynchronized. For `500`
+/// responses, the original diagnostic message and optional error source remain
+/// accessible server-side via [`fmt::Display`],
+/// [`ApiError::diagnostic_message`], and [`std::error::Error::source`], while
+/// [`ApiError::to_body`] and HTTP responses always redact to
+/// [`INTERNAL_ERROR_MESSAGE`].
+#[derive(Debug)]
+pub struct ApiError(Box<ApiErrorInner>);
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} ({}): {}",
+            self.0.code,
+            self.0.code.http_status(),
+            self.0.message
+        )
+    }
+}
+
+impl StdError for ApiError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.0
+            .source
+            .as_deref()
+            .map(|err| err as &(dyn StdError + 'static))
+    }
 }
 
 impl ApiError {
@@ -255,13 +279,13 @@ impl ApiError {
     /// [`INTERNAL_ERROR_MESSAGE`] when serialized for clients.
     #[must_use]
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self {
+        Self(Box::new(ApiErrorInner {
             code,
             message: message.into(),
             details: None,
             source: None,
             headers: Vec::new(),
-        }
+        }))
     }
 
     /// Builds an [`ApiError`] with a custom HTTP `4xx`/`5xx` status and domain error code.
@@ -284,13 +308,13 @@ impl ApiError {
         E: StdError + Send + Sync + 'static,
     {
         let diagnostic = source.to_string();
-        Self {
+        Self(Box::new(ApiErrorInner {
             code: ErrorCode::InternalError,
             message: diagnostic,
             details: None,
             source: Some(Box::new(source)),
             headers: Vec::new(),
-        }
+        }))
     }
 
     /// Attaches an underlying error cause for server-side diagnostics and `Error::source()`.
@@ -301,7 +325,7 @@ impl ApiError {
     where
         E: StdError + Send + Sync + 'static,
     {
-        self.source = Some(Box::new(source));
+        self.0.source = Some(Box::new(source));
         self
     }
 
@@ -311,8 +335,8 @@ impl ApiError {
     /// never serialize to the client.
     #[must_use]
     pub fn with_details(mut self, details: serde_json::Value) -> Self {
-        if !self.code.is_internal() {
-            self.details = Some(details);
+        if !self.0.code.is_internal() {
+            self.0.details = Some(details);
         }
         self
     }
@@ -320,7 +344,7 @@ impl ApiError {
     /// Appends an HTTP response header to be sent with this error response.
     #[must_use]
     pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
-        self.headers.push((name, value));
+        self.0.headers.push((name, value));
         self
     }
 
@@ -356,19 +380,19 @@ impl ApiError {
     /// Returns the numeric HTTP status code (`400..=599`).
     #[must_use]
     pub const fn status(&self) -> u16 {
-        self.code.http_status()
+        self.0.code.http_status()
     }
 
     /// Returns the typed [`actix_web::http::StatusCode`].
     #[must_use]
     pub fn http_status_code(&self) -> StatusCode {
-        self.code.status_code()
+        self.0.code.status_code()
     }
 
     /// Returns the [`ErrorCode`] for this error.
     #[must_use]
     pub const fn code(&self) -> &ErrorCode {
-        &self.code
+        &self.0.code
     }
 
     /// Returns the client-safe error message that will be serialized on the wire.
@@ -376,33 +400,33 @@ impl ApiError {
     /// Always returns [`INTERNAL_ERROR_MESSAGE`] for HTTP `500` errors.
     #[must_use]
     pub fn client_message(&self) -> &str {
-        if self.code.is_internal() {
+        if self.0.code.is_internal() {
             INTERNAL_ERROR_MESSAGE
         } else {
-            &self.message
+            &self.0.message
         }
     }
 
     /// Returns the unredacted diagnostic message for server-side logging.
     #[must_use]
     pub fn diagnostic_message(&self) -> &str {
-        &self.message
+        &self.0.message
     }
 
     /// Returns optional client-safe structured details (`None` for HTTP `500` errors).
     #[must_use]
     pub fn details(&self) -> Option<&serde_json::Value> {
-        if self.code.is_internal() {
+        if self.0.code.is_internal() {
             None
         } else {
-            self.details.as_ref()
+            self.0.details.as_ref()
         }
     }
 
     /// Returns the HTTP response headers attached to this error.
     #[must_use]
     pub fn headers(&self) -> &[(HeaderName, HeaderValue)] {
-        &self.headers
+        &self.0.headers
     }
 
     /// Builds a `400 Bad Request` error.
@@ -512,11 +536,11 @@ impl ApiError {
     /// Converts this error into its client-safe serializable [`ApiErrorBody`].
     #[must_use]
     pub fn to_body(&self) -> ApiErrorBody {
-        if self.code.is_internal() {
+        if self.0.code.is_internal() {
             return ApiErrorBody {
                 success: false,
                 status: 500,
-                code: self.code.as_str().to_owned(),
+                code: self.0.code.as_str().to_owned(),
                 message: INTERNAL_ERROR_MESSAGE.to_owned(),
                 details: None,
             };
@@ -524,33 +548,33 @@ impl ApiError {
 
         ApiErrorBody {
             success: false,
-            status: self.code.http_status(),
-            code: self.code.as_str().to_owned(),
-            message: self.message.clone(),
-            details: self.details.clone(),
+            status: self.0.code.http_status(),
+            code: self.0.code.as_str().to_owned(),
+            message: self.0.message.clone(),
+            details: self.0.details.clone(),
         }
     }
 }
 
 impl ResponseError for ApiError {
     fn status_code(&self) -> StatusCode {
-        self.code.status_code()
+        self.0.code.status_code()
     }
 
     fn error_response(&self) -> HttpResponse<BoxBody> {
         #[cfg(feature = "tracing")]
-        if self.code.is_server_error() {
+        if self.0.code.is_server_error() {
             tracing::error!(
                 status = self.status(),
-                code = self.code.as_str(),
-                diagnostic = %self.message,
-                source = ?self.source,
+                code = self.0.code.as_str(),
+                diagnostic = %self.0.message,
+                source = ?self.0.source,
                 "API server error"
             );
         }
 
         let mut builder = HttpResponse::build(self.status_code());
-        for (name, value) in &self.headers {
+        for (name, value) in &self.0.headers {
             builder.append_header((name.clone(), value.clone()));
         }
         builder.json(self.to_body())
@@ -567,6 +591,14 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn api_error_is_pointer_sized() {
+        assert_eq!(
+            std::mem::size_of::<ApiError>(),
+            std::mem::size_of::<usize>()
+        );
+    }
 
     #[test]
     fn standard_error_codes_map_to_expected_statuses() {
@@ -712,7 +744,7 @@ mod tests {
                 .get("message")
                 .and_then(Value::as_str)
                 .ok_or("missing message field")?;
-            assert!(!msg.is_empty());
+            assert_ne!(msg, "");
             assert!(messages.insert(msg.to_owned()));
         }
 
